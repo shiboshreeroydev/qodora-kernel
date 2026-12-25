@@ -12,13 +12,16 @@ build/qodora-kernel.elf: src/boot.S src/kernel.c linker.ld
 	$(CC) $(LDFLAGS) build/boot.o build/kernel.o -o $@
 	@echo "Built $@"
 
-run: all
-	qemu-system-i386 -kernel build/qodora-kernel.elf -m 128M
+disk:
+	python3 tools/make-test-disk.py
 
-run-serial: all
-	qemu-system-i386 -kernel build/qodora-kernel.elf -m 128M -serial stdio -display none -monitor none
+run: all disk
+	qemu-system-i386 -kernel build/qodora-kernel.elf -m 128M -drive file=build/test-disk.img,format=raw,if=ide,index=0
+
+run-serial: all disk
+	qemu-system-i386 -kernel build/qodora-kernel.elf -m 128M -drive file=build/test-disk.img,format=raw,if=ide,index=0 -serial stdio -display none -monitor none
 
 clean:
 	rm -rf build
 
-.PHONY: all run run-serial clean
+.PHONY: all run run-serial disk clean

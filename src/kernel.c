@@ -1,5 +1,5 @@
 /* ============================================================
-   Qodora Kernel v1.0.0 — a real, bootable, from-scratch x86 kernel
+   Qodora Kernel v2.0.0 — a real, bootable, from-scratch x86 kernel
    Designed and developed by Shiboshree Roy (Qodora)
    32-bit protected mode, Multiboot 1, freestanding C (no libc).
    VGA + serial console, GDT/IDT/PIC/PIT, PS/2 keyboard,
@@ -12,6 +12,9 @@
 static inline void outb(uint16_t p, uint8_t v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
 static inline uint8_t inb(uint16_t p){ uint8_t r; __asm__ volatile("inb %1,%0":"=a"(r):"Nd"(p)); return r; }
 static inline void io_wait(void){ outb(0x80,0); }
+static inline void insw(uint16_t p,void*buf,uint32_t count){
+    __asm__ volatile("rep insw":"+D"(buf),"+c"(count):"d"(p):"memory");
+}
 
 /* ---------------- own string/memory ---------------- */
 static size_t kstrlen(const char*s){ size_t n=0; while(s[n])n++; return n; }
@@ -20,6 +23,9 @@ static int kstrncmp(const char*a,const char*b,size_t n){ for(size_t i=0;i<n;i++)
 static void *kmemset(void*d,int v,size_t n){ uint8_t*p=d; while(n--)*p++=(uint8_t)v; return d; }
 static void *kmemcpy(void*d,const void*s,size_t n){ uint8_t*dd=d; const uint8_t*ss=s; while(n--)*dd++=*ss++; return d; }
 static char *kstrcpy(char*d,const char*s){ char*r=d; while((*d++=*s++)); return r; }
+/* compiler may emit calls to these even freestanding */
+void *memcpy(void*d,const void*src,size_t n){ return kmemcpy(d,src,n); }
+void *memset(void*d,int v,size_t n){ return kmemset(d,v,n); }
 
 /* ---------------- serial COM1 ---------------- */
 #define COM1 0x3F8
@@ -92,19 +98,36 @@ static void panic(const char*msg){
 /* ---------------- GDT ---------------- */
 struct gdt_entry{ uint16_t limit_lo, base_lo; uint8_t base_mid, access, gran, base_hi; } __attribute__((packed));
 struct gdt_ptr{ uint16_t limit; uint32_t base; } __attribute__((packed));
-static struct gdt_entry gdt[3];
+static struct gdt_entry gdt[6];
 static struct gdt_ptr gdtp;
 extern void gdt_flush(uint32_t);
 static void gdt_set(int i,uint32_t base,uint32_t limit,uint8_t access,uint8_t gran){
     gdt[i].base_lo=base&0xFFFF; gdt[i].base_mid=(base>>16)&0xFF; gdt[i].base_hi=(base>>24)&0xFF;
     gdt[i].limit_lo=limit&0xFFFF; gdt[i].gran=((limit>>16)&0x0F)|(gran&0xF0); gdt[i].access=access;
 }
+struct tss_entry{
+    uint32_t prev_tss, esp0, ss0, esp1, ss1, esp2, ss2, cr3, eip, eflags;
+    uint32_t eax, ecx, edx, ebx, esp, ebp, esi, edi;
+    uint32_t es, cs, ss, ds, fs, gs, ldt;
+    uint16_t trap, iomap_base;
+} __attribute__((packed));
+static struct tss_entry tss;
+static uint8_t kernel_syscall_stack[16384] __attribute__((aligned(16)));
+extern void tss_flush(void);
 static void gdt_init(void){
     gdtp.limit=sizeof(gdt)-1; gdtp.base=(uint32_t)&gdt;
     gdt_set(0,0,0,0,0);
-    gdt_set(1,0,0xFFFFFFFF,0x9A,0xCF); /* code */
-    gdt_set(2,0,0xFFFFFFFF,0x92,0xCF); /* data */
+    gdt_set(1,0,0xFFFFFFFF,0x9A,0xCF); /* 0x08 kernel code */
+    gdt_set(2,0,0xFFFFFFFF,0x92,0xCF); /* 0x10 kernel data */
+    gdt_set(3,0,0xFFFFFFFF,0xFA,0xCF); /* 0x18 user code DPL3 */
+    gdt_set(4,0,0xFFFFFFFF,0xF2,0xCF); /* 0x20 user data DPL3 */
+    kmemset(&tss,0,sizeof(tss));
+    tss.ss0=0x10;
+    tss.esp0=(uint32_t)(kernel_syscall_stack+sizeof(kernel_syscall_stack));
+    tss.iomap_base=sizeof(tss);
+    gdt_set(5,(uint32_t)&tss,sizeof(tss)-1,0x89,0x00); /* 0x28 TSS */
     gdt_flush((uint32_t)&gdtp);
+    tss_flush();
 }
 
 /* ---------------- IDT / PIC / PIT / keyboard ---------------- */
@@ -117,10 +140,13 @@ extern void idt_flush(uint32_t);
 ISR(0);ISR(1);ISR(2);ISR(3);ISR(4);ISR(5);ISR(6);ISR(7);ISR(8);ISR(9);ISR(10);ISR(11);
 ISR(12);ISR(13);ISR(14);ISR(15);ISR(16);ISR(17);ISR(18);ISR(19);ISR(20);ISR(21);ISR(22);
 ISR(23);ISR(24);ISR(25);ISR(26);ISR(27);ISR(28);ISR(29);ISR(30);ISR(31);
-extern void irq0(void); extern void irq1(void);
+extern void irq0(void); extern void irq1(void); extern void syscall_stub(void);
 
 struct regs{ uint32_t ds, edi, esi, ebp, esp, ebx, edx, ecx, eax, int_no, err; };
 static volatile uint32_t ticks=0;
+#define MAX_TASKS 8
+static volatile uint32_t task_ticks[MAX_TASKS];
+static int current_task=0;
 
 #define KB_BUF 256
 static volatile char kb_buf[KB_BUF];
@@ -166,17 +192,28 @@ static void idt_init(void){
     pic_remap();
     idt_set(32,(uint32_t)irq0,0x08,0x8E);
     idt_set(33,(uint32_t)irq1,0x08,0x8E);
+    idt_set(0x80,(uint32_t)syscall_stub,0x08,0xEE); /* DPL3 syscall gate */
     idt_flush((uint32_t)&idtp);
     /* PIT channel 0, 100 Hz */
     uint16_t div=1193182/100;
     outb(0x43,0x36); outb(0x40,div&0xFF); outb(0x40,div>>8);
 }
 void isr_handler(struct regs r){
+    if(r.int_no==14){
+        uint32_t cr2; __asm__ volatile("mov %%cr2,%0":"=r"(cr2));
+        puts("\nPAGE FAULT at "); puthex(cr2);
+        puts(" err="); putu(r.err);
+        puts(r.err&1?" (protection":" (not present");
+        puts(r.err&2?", write":", read");
+        puts(r.err&4?", user mode)":", kernel mode)");
+        putc('\n');
+        panic("page fault");
+    }
     puts("\nCPU exception "); putu(r.int_no); puts(" err="); putu(r.err); putc('\n');
     panic("unhandled CPU exception");
 }
 void irq_handler(struct regs r){
-    if(r.int_no==32){ ticks++; }
+    if(r.int_no==32){ ticks++; task_ticks[current_task]++; }
     else if(r.int_no==33){
         uint8_t sc=inb(0x60);
         if(sc==0x2A||sc==0x36) shift_down=1;
@@ -294,7 +331,7 @@ static int fs_write(const char*name,const char*data){
 static void fs_init(void){
     kmemset(ramfs,0,sizeof(ramfs));
     fs_write("README.txt",
-        "Qodora Kernel v1.0.0\n"
+        "Qodora Kernel v2.0.0\n"
         "Designed and developed by Shiboshree Roy.\n"
         "Type 'help' for commands. Files live in RAM (RamFS).\n");
     fs_write("about.txt",
@@ -305,12 +342,10 @@ static void fs_init(void){
 
 /* ---------------- cooperative multitasking ---------------- */
 extern void context_switch(uint32_t*old_esp,uint32_t new_esp);
-#define MAX_TASKS 8
 #define TASK_STACK 8192
 struct task{ uint32_t esp; int state; /*0 empty 1 ready 2 done*/ char name[16]; };
 static struct task tasks[MAX_TASKS];
 static uint8_t task_stacks[MAX_TASKS][TASK_STACK] __attribute__((aligned(16)));
-static int current_task=0;
 static void task_yield(void){
     int next=-1;
     for(int i=1;i<=MAX_TASKS;i++){
@@ -357,7 +392,11 @@ static void tasks_demo(void){
         if(!alive) break;
         task_yield();
     }
-    puts("All tasks finished.\n");
+    puts("All tasks finished. Timer ticks per task (100 Hz):\n");
+    for(int i=0;i<MAX_TASKS;i++) if(tasks[i].state){
+        puts("  task "); puts(tasks[i].name); puts(": ");
+        putu(task_ticks[i]); puts(" ticks\n");
+    }
 }
 
 /* ---------------- CPUID ---------------- */
@@ -378,6 +417,175 @@ static void cpu_brand(char*out){
         cpuid(0,&a,&b,&c,&d);
         uint32_t*p=(uint32_t*)out; *p++=b;*p++=d;*p++=c; out[12]=0;
     }
+}
+
+/* ---------------- paging (identity map) ---------------- */
+#define PAGE_PRESENT 0x1
+#define PAGE_RW      0x2
+#define PAGE_USER    0x4
+static uint32_t page_dir[1024] __attribute__((aligned(4096)));
+static uint32_t page_tables[32][1024] __attribute__((aligned(4096)));
+static uint32_t paging_mapped_mb=0;
+static int paging_on=0;
+static void paging_init(void){
+    uint32_t mb=total_ram_kb/1024;
+    if(mb>128) mb=128;
+    if(mb<16) mb=16;
+    paging_mapped_mb=mb;
+    kmemset(page_dir,0,sizeof(page_dir));
+    kmemset(page_tables,0,sizeof(page_tables));
+    uint32_t tables=(mb+3)/4;
+    for(uint32_t t=0;t<tables;t++){
+        for(uint32_t i=0;i<1024;i++){
+            uint32_t addr=(t*1024+i)*4096;
+            page_tables[t][i]=addr|PAGE_PRESENT|PAGE_RW; /* supervisor */
+        }
+        page_dir[t]=((uint32_t)page_tables[t])|PAGE_PRESENT|PAGE_RW|PAGE_USER;
+    }
+    __asm__ volatile("mov %0,%%cr3"::"r"(page_dir));
+    uint32_t cr0; __asm__ volatile("mov %%cr0,%0":"=r"(cr0));
+    cr0|=0x80000000; /* CR0.PG */
+    __asm__ volatile("mov %0,%%cr0"::"r"(cr0));
+    paging_on=1;
+}
+static void page_mark_user(uint32_t addr,int writable){
+    uint32_t page=addr/4096, t=page/1024, i=page%1024;
+    if(t>=32) return;
+    page_tables[t][i]|=PAGE_USER|(writable?PAGE_RW:0);
+    __asm__ volatile("invlpg (%0)"::"r"(addr&~0xFFF):"memory");
+}
+
+/* ---------------- ATA PIO disk driver (primary master, LBA28) ---------------- */
+#define ATA_IO   0x1F0
+#define ATA_CTRL 0x3F6
+static int ata_present=0;
+static char ata_model[41], ata_serial[21];
+static uint32_t ata_sectors=0;
+static int ata_wait_bsy(void){
+    for(int i=0;i<100000;i++) if(!(inb(ATA_IO+7)&0x80)) return 0;
+    return -1;
+}
+static int ata_wait_drq(void){
+    for(int i=0;i<100000;i++){
+        uint8_t st=inb(ATA_IO+7);
+        if(st&0x01) return -1;          /* ERR */
+        if(!(st&0x80)&&(st&0x08)) return 0; /* !BSY && DRQ */
+    }
+    return -1;
+}
+static void ata_str(uint16_t*words,int start,int count,char*out){
+    int o=0;
+    for(int i=0;i<count;i++){
+        uint16_t w=words[start+i];
+        out[o++]=(char)(w>>8); out[o++]=(char)(w&0xFF);
+    }
+    out[o]=0;
+    while(o>0&&out[o-1]==' ') out[--o]=0;
+}
+static void ata_init(void){
+    outb(ATA_IO+6,0xA0);               /* master */
+    for(int i=0;i<4;i++) inb(ATA_CTRL);/* 400ns delay */
+    if(inb(ATA_IO+7)==0xFF) return;    /* floating bus: no drive */
+    outb(ATA_IO+2,0); outb(ATA_IO+3,0); outb(ATA_IO+4,0); outb(ATA_IO+5,0);
+    outb(ATA_IO+7,0xEC);               /* IDENTIFY */
+    if(inb(ATA_IO+7)==0) return;
+    if(ata_wait_bsy()) return;
+    if(inb(ATA_IO+4)||inb(ATA_IO+5)) return; /* ATAPI, not ATA disk */
+    if(ata_wait_drq()) return;
+    static uint16_t id[256];
+    insw(ATA_IO,id,256);
+    ata_str(id,27,20,ata_model);
+    ata_str(id,10,10,ata_serial);
+    ata_sectors=(uint32_t)id[60]|((uint32_t)id[61]<<16);
+    ata_present=1;
+}
+static int ata_read_sector(uint32_t lba,uint8_t*buf){
+    if(!ata_present) return -1;
+    if(ata_wait_bsy()) return -1;
+    outb(ATA_IO+6,(uint8_t)(0xE0|((lba>>24)&0x0F))); /* LBA mode master */
+    for(int i=0;i<4;i++) inb(ATA_CTRL);
+    outb(ATA_IO+2,1);                  /* 1 sector */
+    outb(ATA_IO+3,(uint8_t)lba);
+    outb(ATA_IO+4,(uint8_t)(lba>>8));
+    outb(ATA_IO+5,(uint8_t)(lba>>16));
+    outb(ATA_IO+7,0x20);               /* READ SECTORS */
+    if(ata_wait_drq()) return -1;
+    insw(ATA_IO,buf,256);
+    return 0;
+}
+
+/* ---------------- ring-3 user mode + int 0x80 syscalls ----------------
+   Syscall ABI: eax=number, ebx=arg1, ecx=arg2, return in eax.
+     1 write(fd, buf, len in edx)   2 exit(code)
+     3 uptime() -> ticks            4 yield()
+     5 getpid() -> 1                                          */
+extern void enter_user_mode(uint32_t eip,uint32_t user_esp,uint32_t*saved_esp);
+extern void resume_kernel(uint32_t saved_esp);
+static uint32_t saved_kernel_esp=0;
+static int user_exit_code=0;
+void syscall_handler(struct regs*r){
+    switch(r->eax){
+        case 1: { /* write */
+            const char*buf=(const char*)r->ecx;
+            uint32_t len=r->edx;
+            if((uint32_t)buf>=paging_mapped_mb*1024*1024||len>4096){ r->eax=(uint32_t)-1; break; }
+            for(uint32_t i=0;i<len;i++) putc(buf[i]);
+            r->eax=len;
+            break;
+        }
+        case 2: /* exit: abandon user context, resume shell */
+            user_exit_code=(int)r->ebx;
+            resume_kernel(saved_kernel_esp);
+            break;
+        case 3: r->eax=ticks; break;
+        case 4: r->eax=0; break; /* yield: cooperative, nothing else ready */
+        case 5: r->eax=1; break;
+        default: r->eax=(uint32_t)-1;
+    }
+}
+static int user_syscall(int num,int a1,int a2,int a3){
+    int ret;
+    __asm__ volatile("int $0x80":"=a"(ret):"a"(num),"b"(a1),"c"(a2),"d"(a3):"memory");
+    return ret;
+}
+/* Runs at CPL3. Strings built on the user stack (no kernel data access). */
+static void user_program(void){
+    char msg[]="Hello from ring 3! This program runs in user mode (CPL=0";
+    char csmsg[]="0123456789";
+    uint32_t cs; __asm__ volatile("mov %%cs,%0":"=r"(cs));
+    msg[sizeof(msg)-2]='0'+(char)(cs&3); /* prove CPL in the message */
+    (void)csmsg;
+    user_syscall(1,1,(int)msg,sizeof(msg)-1);
+    char msg2[]="), printing only via int 0x80 syscalls.\n";
+    user_syscall(1,1,(int)msg2,sizeof(msg2)-1);
+    int pid=user_syscall(5,0,0,0);
+    int up=user_syscall(3,0,0,0);
+    char info[]="user: getpid()=0 uptime_ticks=000000\n";
+    info[15]='0'+(char)(pid%10);
+    for(int i=0;i<6;i++){ info[35-i]='0'+(char)(up%10); up/=10; }
+    user_syscall(1,1,(int)info,sizeof(info)-1);
+    user_syscall(4,0,0,0); /* yield */
+    char bye[]="user: exiting with code 7\n";
+    user_syscall(1,1,(int)bye,sizeof(bye)-1);
+    user_syscall(2,7,0,0); /* exit(7) */
+    for(;;){}              /* never reached */
+}
+static void user_program_end(void){}
+static void run_usermode(void){
+    uint32_t stack_frame=frame_alloc();
+    if(!stack_frame){ puts("usermode: out of frames\n"); return; }
+    /* only user code pages + user stack page are CPL3-accessible */
+    page_mark_user((uint32_t)user_program,0);
+    page_mark_user((uint32_t)user_syscall,0);
+    page_mark_user((uint32_t)user_program_end,0);
+    page_mark_user(stack_frame,1);
+    tss.esp0=(uint32_t)(kernel_syscall_stack+sizeof(kernel_syscall_stack));
+    puts("Launching user program at CPL3 (int 0x80 syscalls)...\n");
+    enter_user_mode((uint32_t)user_program,stack_frame+4096,&saved_kernel_esp);
+    /* exit syscall resumes here */
+    puts("User program exited, code "); puti(user_exit_code);
+    puts(". Back in kernel shell (CPL0).\n");
+    frame_free(stack_frame);
 }
 
 /* ---------------- shell ---------------- */
@@ -405,6 +613,11 @@ static void cmd_help(void){
          "  echo <text>     print text\n"
          "  calc <a> <op> <b>  calculator (+ - * / %)\n"
          "  tasks           cooperative multitasking demo\n"
+         "  paging          paging status (identity map)\n"
+         "  usermode        run ring-3 user program (int 0x80)\n"
+         "  disk            ATA disk IDENTIFY info\n"
+         "  readsec <lba>   hex dump first 64 bytes of sector\n"
+         "  disksig         read signature string at sector 1\n"
          "  uptime          seconds since boot\n"
          "  color <name>    green|cyan|yellow|white|magenta\n"
          "  clear           clear screen\n"
@@ -417,10 +630,11 @@ static void run_command(char*line){
     if(!*line) return;
     if(!kstrcmp(line,"help")) cmd_help();
     else if(!kstrcmp(line,"about"))
-        puts("Qodora Kernel v1.0.0 — designed and developed by Shiboshree Roy.\n"
-             "From-scratch x86 kernel: interrupts, timer, keyboard, memory\n"
-             "allocator, heap, RamFS, cooperative tasks and shell.\n");
-    else if(!kstrcmp(line,"version")) puts("Qodora Kernel 1.0.0 (i386, Multiboot)\n");
+        puts("Qodora Kernel v2.0.0 — designed and developed by Shiboshree Roy.\n"
+             "From-scratch x86 kernel: paging, ring-3 user mode + syscalls,\n"
+             "ATA disk driver, interrupts, memory allocator, heap, RamFS,\n"
+             "cooperative tasks and shell.\n");
+    else if(!kstrcmp(line,"version")) puts("Qodora Kernel 2.0.0 (i386, Multiboot)\n");
     else if(!kstrcmp(line,"clear")){ vga_clear(); puts("\x1b[2J\x1b[H"); }
     else if(!kstrcmp(line,"uptime")){ puts("uptime: "); putu(ticks/100); puts(" seconds ("); putu(ticks); puts(" ticks)\n"); }
     else if(!kstrcmp(line,"sysinfo")){
@@ -429,7 +643,7 @@ static void run_command(char*line){
         puts("RAM total: "); putu(total_ram_kb/1024); puts(" MB, usable: ");
         putu(usable_ram_kb/1024); puts(" MB\n");
         puts("Uptime: "); putu(ticks/100); puts(" s, timer 100 Hz, keyboard PS/2\n");
-        puts("Kernel: Qodora Kernel 1.0.0 by Shiboshree Roy\n");
+        puts("Kernel: Qodora Kernel 2.0.0 by Shiboshree Roy\n");
     }
     else if(!kstrcmp(line,"mem")){
         /* exercise allocators so stats are real */
@@ -497,6 +711,47 @@ static void run_command(char*line){
         else vga_attr=0x0F;
         puts("color set\n");
     }
+    else if(!kstrcmp(line,"paging")){
+        puts("Paging: "); puts(paging_on?"ON":"OFF");
+        puts(", identity-mapped "); putu(paging_mapped_mb); puts(" MB\n");
+        uint32_t cr3; __asm__ volatile("mov %%cr3,%0":"=r"(cr3));
+        puts("Page directory (CR3): "); puthex(cr3); putc('\n');
+        puts("Kernel pages supervisor-only; user code+stack pages CPL3.\n");
+    }
+    else if(!kstrcmp(line,"usermode")||!kstrcmp(line,"run")) run_usermode();
+    else if(!kstrcmp(line,"disk")){
+        if(!ata_present) puts("disk: no ATA disk on primary master\n");
+        else{
+            puts("ATA disk (primary master, LBA28 PIO):\n");
+            puts("  model:  "); puts(ata_model); putc('\n');
+            puts("  serial: "); puts(ata_serial); putc('\n');
+            puts("  size:   "); putu(ata_sectors); puts(" sectors (");
+            putu(ata_sectors/2048); puts(" MB)\n");
+        }
+    }
+    else if(!kstrncmp(line,"readsec ",8)){
+        int lba=0;
+        if(!parse_int(skip_word(line),&lba)||lba<0){ puts("usage: readsec <lba>\n"); return; }
+        static uint8_t sec[512];
+        if(ata_read_sector((uint32_t)lba,sec)){ puts("readsec: read failed (no disk?)\n"); return; }
+        puts("sector "); putu((uint32_t)lba); puts(" first 64 bytes:\n");
+        for(int row=0;row<4;row++){
+            for(int i=0;i<16;i++){
+                uint8_t b=sec[row*16+i];
+                putc("0123456789ABCDEF"[b>>4]); putc("0123456789ABCDEF"[b&15]); putc(' ');
+            }
+            puts(" |");
+            for(int i=0;i<16;i++){ uint8_t b=sec[row*16+i]; putc(b>=32&&b<127?(char)b:'.'); }
+            puts("|\n");
+        }
+    }
+    else if(!kstrcmp(line,"disksig")){
+        static uint8_t sec[512];
+        if(ata_read_sector(1,sec)){ puts("disksig: read failed (no disk?)\n"); return; }
+        puts("sector 1 signature: ");
+        for(int i=0;i<128&&sec[i]>=32&&sec[i]<127;i++) putc((char)sec[i]);
+        putc('\n');
+    }
     else if(!kstrcmp(line,"reboot")){
         puts("Rebooting...\n");
         uint8_t good=0x02;
@@ -552,19 +807,26 @@ void kernel_main(uint32_t magic, struct mb_info*mbi){
     vga_clear();
     vga_attr=0x0B;
     puts("============================================================\n");
-    puts("  Qodora Kernel v1.0.0\n");
+    puts("  Qodora Kernel v2.0.0\n");
     puts("  Designed and developed by Shiboshree Roy\n");
     puts("============================================================\n");
     vga_attr=0x0F;
     if(magic!=0x2BADB002) panic("not booted by a Multiboot bootloader");
     puts("[ok] Multiboot boot, 32-bit protected mode\n");
-    gdt_init();  puts("[ok] GDT loaded (flat code/data)\n");
+    gdt_init();  puts("[ok] GDT loaded (kernel + user segments, TSS)\n");
     idt_init();  puts("[ok] IDT + PIC remapped, PIT timer 100 Hz, PS/2 keyboard IRQ\n");
     memory_init(mbi);
     puts("[ok] Memory map parsed: "); putu(total_ram_kb/1024); puts(" MB total, ");
     putu(usable_ram_kb/1024); puts(" MB usable, frame allocator ready\n");
+    paging_init();
+    puts("[ok] Paging enabled, identity-mapped "); putu(paging_mapped_mb); puts(" MB\n");
     heap_init(); puts("[ok] Heap ready ("); putu(HEAP_SIZE/1024); puts(" KB, kmalloc/kfree)\n");
     fs_init();   puts("[ok] RamFS mounted (README.txt, about.txt)\n");
+    ata_init();
+    if(ata_present){ puts("[ok] ATA disk: "); puts(ata_model); puts(" (");
+        putu(ata_sectors/2048); puts(" MB)\n"); }
+    else puts("[--] No ATA disk on primary master\n");
+    puts("[ok] Ring-3 user mode ready (TSS, int 0x80 syscalls)\n");
     __asm__ volatile("sti");
     puts("[ok] Interrupts enabled\n");
     puts("\nWelcome to Qodora Shell. Type 'help' and press Enter.\n\n");

@@ -48,6 +48,61 @@ idt_flush:
     lidt (%eax)
     ret
 
+/* ---- TSS loader ---- */
+.globl tss_flush
+tss_flush:
+    mov $0x28, %ax
+    ltr %ax
+    ret
+
+/* ---- Ring-3 entry / exit ----
+   void enter_user_mode(uint32_t eip, uint32_t user_esp,
+                        uint32_t *saved_kernel_esp)
+   Saves callee-saved registers + return address on the kernel stack,
+   stores that stack pointer, then irets to CPL3. The exit syscall
+   calls resume_kernel(saved_esp) which unwinds back to the caller. */
+.globl enter_user_mode
+enter_user_mode:
+    push %ebx
+    push %esi
+    push %edi
+    push %ebp
+    mov 28(%esp), %eax          /* saved_kernel_esp pointer */
+    mov %esp, (%eax)
+    mov 24(%esp), %ecx          /* user_esp */
+    mov 20(%esp), %edx          /* user eip */
+    mov $0x23, %ax              /* user data selector | RPL3 */
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    push $0x23                  /* SS */
+    push %ecx                   /* user ESP */
+    pushf
+    pop %eax
+    or $0x200, %eax             /* IF=1 in user mode */
+    push %eax                   /* EFLAGS */
+    push $0x1B                  /* user code selector | RPL3 */
+    push %edx                   /* EIP */
+    iret
+
+/* void resume_kernel(uint32_t saved_esp) — never returns to caller;
+   returns from enter_user_mode instead. */
+.globl resume_kernel
+resume_kernel:
+    mov 4(%esp), %esp
+    mov $0x10, %ax              /* restore kernel data segments */
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    sti                         /* syscall gate ran with IF=0 */
+    pop %ebp
+    pop %edi
+    pop %esi
+    pop %ebx
+    ret
+
 /* ---- Cooperative context switch ----
    void context_switch(uint32_t *old_esp, uint32_t new_esp) */
 .globl context_switch
@@ -123,6 +178,33 @@ ISR_NOERR 30
 ISR_NOERR 31
 IRQ 0, 32
 IRQ 1, 33
+
+/* ---- Syscall gate int 0x80 (IDT DPL3, callable from ring 3) ---- */
+.globl syscall_stub
+syscall_stub:
+    cli
+    push $0                     /* dummy err */
+    push $128                   /* int_no */
+    pusha
+    mov %ds, %ax
+    push %eax
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    push %esp                   /* struct regs* (ds field is on top) */
+    call syscall_handler
+    add $4, %esp
+    pop %eax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    popa                        /* eax = syscall return value */
+    add $8, %esp
+    sti
+    iret
 
 isr_common:
     pusha
