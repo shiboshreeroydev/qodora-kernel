@@ -1,5 +1,5 @@
 /* ============================================================
-   Qodora Kernel v2.0.0 — a real, bootable, from-scratch x86 kernel
+   Qodora Kernel v3.0.0 — a real, bootable, from-scratch x86 kernel
    Designed and developed by Shiboshree Roy (Qodora)
    32-bit protected mode, Multiboot 1, freestanding C (no libc).
    VGA + serial console, GDT/IDT/PIC/PIT, PS/2 keyboard,
@@ -7,6 +7,7 @@
    ============================================================ */
 #include <stdint.h>
 #include <stddef.h>
+#include "hello_elf.h" /* generated: embedded user/hello.elf */
 
 /* ---------------- port IO ---------------- */
 static inline void outb(uint16_t p, uint8_t v){ __asm__ volatile("outb %0,%1"::"a"(v),"Nd"(p)); }
@@ -14,6 +15,9 @@ static inline uint8_t inb(uint16_t p){ uint8_t r; __asm__ volatile("inb %1,%0":"
 static inline void io_wait(void){ outb(0x80,0); }
 static inline void insw(uint16_t p,void*buf,uint32_t count){
     __asm__ volatile("rep insw":"+D"(buf),"+c"(count):"d"(p):"memory");
+}
+static inline void outsw(uint16_t p,const void*buf,uint32_t count){
+    __asm__ volatile("rep outsw":"+S"(buf),"+c"(count):"d"(p):"memory");
 }
 
 /* ---------------- own string/memory ---------------- */
@@ -331,9 +335,9 @@ static int fs_write(const char*name,const char*data){
 static void fs_init(void){
     kmemset(ramfs,0,sizeof(ramfs));
     fs_write("README.txt",
-        "Qodora Kernel v2.0.0\n"
+        "Qodora Kernel v3.0.0\n"
         "Designed and developed by Shiboshree Roy.\n"
-        "Type 'help' for commands. Files live in RAM (RamFS).\n");
+        "Type 'help'. RamFS is volatile; QodoraFS files persist on disk.\n");
     fs_write("about.txt",
         "Qodora Kernel: from-scratch x86 kernel.\n"
         "VGA+serial console, interrupts, timer, keyboard,\n"
@@ -513,6 +517,23 @@ static int ata_read_sector(uint32_t lba,uint8_t*buf){
     insw(ATA_IO,buf,256);
     return 0;
 }
+static int ata_write_sector(uint32_t lba,const uint8_t*buf){
+    if(!ata_present) return -1;
+    if(ata_wait_bsy()) return -1;
+    outb(ATA_IO+6,(uint8_t)(0xE0|((lba>>24)&0x0F))); /* LBA mode master */
+    for(int i=0;i<4;i++) inb(ATA_CTRL);
+    outb(ATA_IO+2,1);                  /* 1 sector */
+    outb(ATA_IO+3,(uint8_t)lba);
+    outb(ATA_IO+4,(uint8_t)(lba>>8));
+    outb(ATA_IO+5,(uint8_t)(lba>>16));
+    outb(ATA_IO+7,0x30);               /* WRITE SECTORS */
+    if(ata_wait_drq()) return -1;
+    outsw(ATA_IO,buf,256);
+    outb(ATA_IO+7,0xE7);               /* CACHE FLUSH: data reaches the disk */
+    if(ata_wait_bsy()) return -1;
+    if(inb(ATA_IO+7)&0x01) return -1;  /* ERR */
+    return 0;
+}
 
 /* ---------------- ring-3 user mode + int 0x80 syscalls ----------------
    Syscall ABI: eax=number, ebx=arg1, ecx=arg2, return in eax.
@@ -588,6 +609,168 @@ static void run_usermode(void){
     frame_free(stack_frame);
 }
 
+
+/* ---------------- ELF32 loader ----------------
+   Loads a static ELF32 executable's PT_LOAD segments into user pages
+   (marked CPL3 in the page tables), zeroes BSS, and enters ring 3
+   at the ELF entry point with a fresh user stack. */
+struct elf32_ehdr{
+    uint8_t ident[16]; uint16_t type, machine; uint32_t version, entry;
+    uint32_t phoff, shoff, flags; uint16_t ehsize, phentsize, phnum;
+    uint16_t shentsize, shnum, shstrndx;
+} __attribute__((packed));
+struct elf32_phdr{
+    uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align;
+} __attribute__((packed));
+#define PT_LOAD 1
+static const char*elf_load(const uint8_t*img,uint32_t len,uint32_t*entry_out){
+    if(len<sizeof(struct elf32_ehdr)) return "file too small";
+    const struct elf32_ehdr*eh=(const struct elf32_ehdr*)img;
+    if(eh->ident[0]!=0x7F||eh->ident[1]!='E'||eh->ident[2]!='L'||eh->ident[3]!='F')
+        return "bad ELF magic";
+    if(eh->ident[4]!=1) return "not a 32-bit (ELFCLASS32) executable";
+    if(eh->ident[5]!=1) return "not little-endian";
+    if(eh->type!=2) return "not an executable (ET_EXEC)";
+    if(eh->machine!=3) return "not an x86 (EM_386) executable";
+    if(eh->phentsize<sizeof(struct elf32_phdr)||eh->phnum==0||eh->phnum>16)
+        return "bad program header table";
+    if(eh->phoff+eh->phnum*sizeof(struct elf32_phdr)>len)
+        return "program headers outside file";
+    uint32_t ram_end=paging_mapped_mb*1024*1024;
+    int loaded=0, entry_ok=0;
+    for(int i=0;i<eh->phnum;i++){
+        const struct elf32_phdr*ph=(const struct elf32_phdr*)
+            (img+eh->phoff+i*sizeof(struct elf32_phdr));
+        if(ph->type!=PT_LOAD) continue;
+        if(ph->filesz>ph->memsz) return "segment filesz > memsz";
+        if(ph->offset+ph->filesz>len) return "segment outside file";
+        /* user programs live at >=16MB, clear of kernel+heap, inside RAM */
+        if(ph->vaddr<0x01000000||ph->vaddr+ph->memsz>ram_end||ph->memsz>4*1024*1024)
+            return "segment address outside user area";
+        kmemcpy((void*)ph->vaddr,img+ph->offset,ph->filesz);
+        kmemset((uint8_t*)ph->vaddr+ph->filesz,0,ph->memsz-ph->filesz); /* BSS */
+        for(uint32_t a=ph->vaddr&~0xFFF;a<ph->vaddr+ph->memsz;a+=4096)
+            page_mark_user(a,1);
+        if(eh->entry>=ph->vaddr&&eh->entry<ph->vaddr+ph->memsz) entry_ok=1;
+        loaded++;
+    }
+    if(!loaded) return "no PT_LOAD segments";
+    if(!entry_ok) return "entry point outside loaded segments";
+    *entry_out=eh->entry;
+    return NULL;
+}
+static void exec_elf(const char*name,const uint8_t*img,uint32_t len){
+    uint32_t entry=0;
+    const char*err=elf_load(img,len,&entry);
+    if(err){ puts("exec: "); puts(name); puts(": rejected: "); puts(err); putc('\n'); return; }
+    uint32_t stack_frame=frame_alloc();
+    if(!stack_frame){ puts("exec: out of frames\n"); return; }
+    page_mark_user(stack_frame,1);
+    tss.esp0=(uint32_t)(kernel_syscall_stack+sizeof(kernel_syscall_stack));
+    puts("exec: loaded "); puts(name); puts(" (ELF32, "); putu(len);
+    puts(" bytes), entry "); puthex(entry); puts(", entering ring 3...\n");
+    enter_user_mode(entry,stack_frame+4096,&saved_kernel_esp);
+    puts("exec: "); puts(name); puts(" exited, code "); puti(user_exit_code);
+    puts(". Back in kernel shell (CPL0).\n");
+    frame_free(stack_frame);
+}
+
+/* ---------------- QodoraFS: persistent file system on ATA disk ----
+   On-disk layout (512-byte sectors, LBA28):
+     sector 0..63    reserved (boot/signature area, untouched)
+     sector 64       superblock: magic "QODORAFS", version, geometry
+     sector 65..68   directory: 32 entries x 64 bytes
+     sector 128..    file data, contiguous allocation (bump allocator;
+                     deleted/overwritten space is reclaimed by format)
+   Max file size 64 KB. No subdirectories, permissions or journaling. */
+#define QFS_SUPER_LBA 64
+#define QFS_DIR_LBA   65
+#define QFS_DIR_SECTORS 4
+#define QFS_DATA_LBA  128
+#define QFS_MAX_FILES 32
+#define QFS_MAX_FILE_SECTORS 128
+struct qfs_super{
+    char magic[8]; uint32_t version, dir_lba, dir_sectors, data_lba;
+    uint32_t total_sectors, max_files, reserved[3];
+} __attribute__((packed));
+struct qfs_entry{
+    char name[32]; uint32_t size, start_sector, sector_count, used;
+    uint32_t reserved[4];
+} __attribute__((packed));
+static struct qfs_entry qfs_dir[QFS_MAX_FILES];
+static int qfs_mounted=0;
+static uint8_t qfs_sec[512];
+static int qfs_save_dir(void){
+    for(int s=0;s<QFS_DIR_SECTORS;s++)
+        if(ata_write_sector(QFS_DIR_LBA+s,(uint8_t*)qfs_dir+s*512)) return -1;
+    return 0;
+}
+static int qfs_mount(void){
+    qfs_mounted=0;
+    if(!ata_present) return -1;
+    if(ata_read_sector(QFS_SUPER_LBA,qfs_sec)) return -1;
+    struct qfs_super*sb=(struct qfs_super*)qfs_sec;
+    if(kstrncmp(sb->magic,"QODORAFS",8)||sb->version!=1||
+       sb->dir_lba!=QFS_DIR_LBA||sb->data_lba!=QFS_DATA_LBA) return -1;
+    for(int s=0;s<QFS_DIR_SECTORS;s++)
+        if(ata_read_sector(QFS_DIR_LBA+s,(uint8_t*)qfs_dir+s*512)) return -1;
+    qfs_mounted=1;
+    return 0;
+}
+static int qfs_format(void){
+    if(!ata_present) return -1;
+    kmemset(qfs_sec,0,512);
+    struct qfs_super*sb=(struct qfs_super*)qfs_sec;
+    kmemcpy(sb->magic,"QODORAFS",8);
+    sb->version=1; sb->dir_lba=QFS_DIR_LBA; sb->dir_sectors=QFS_DIR_SECTORS;
+    sb->data_lba=QFS_DATA_LBA; sb->total_sectors=ata_sectors;
+    sb->max_files=QFS_MAX_FILES;
+    if(ata_write_sector(QFS_SUPER_LBA,qfs_sec)) return -1;
+    kmemset(qfs_dir,0,sizeof(qfs_dir));
+    if(qfs_save_dir()) return -1;
+    qfs_mounted=1;
+    return 0;
+}
+static struct qfs_entry*qfs_find(const char*name){
+    for(int i=0;i<QFS_MAX_FILES;i++)
+        if(qfs_dir[i].used&&!kstrcmp(qfs_dir[i].name,name)) return &qfs_dir[i];
+    return NULL;
+}
+static uint32_t qfs_next_free(void){
+    uint32_t next=QFS_DATA_LBA;
+    for(int i=0;i<QFS_MAX_FILES;i++)
+        if(qfs_dir[i].used&&qfs_dir[i].start_sector+qfs_dir[i].sector_count>next)
+            next=qfs_dir[i].start_sector+qfs_dir[i].sector_count;
+    return next;
+}
+static int qfs_write_file(const char*name,const char*text){
+    if(!qfs_mounted) return -2;
+    uint32_t size=kstrlen(text);
+    uint32_t sectors=(size+511)/512; if(!sectors)sectors=1;
+    if(sectors>QFS_MAX_FILE_SECTORS) return -3;
+    struct qfs_entry*e=qfs_find(name);
+    if(!e){
+        for(int i=0;i<QFS_MAX_FILES;i++) if(!qfs_dir[i].used){ e=&qfs_dir[i]; break; }
+        if(!e) return -4;
+        kmemset(e,0,sizeof(*e)); kstrcpy(e->name,name); e->used=1;
+        e->sector_count=0;
+    }
+    if(sectors>e->sector_count){ /* grow: bump-allocate fresh contiguous run */
+        e->start_sector=qfs_next_free();
+        e->sector_count=sectors;
+        if(e->start_sector+sectors>ata_sectors) return -5;
+    }
+    for(uint32_t s=0;s<sectors;s++){
+        kmemset(qfs_sec,0,512);
+        uint32_t off=s*512, chunk=size>off?size-off:0;
+        if(chunk>512)chunk=512;
+        kmemcpy(qfs_sec,text+off,chunk);
+        if(ata_write_sector(e->start_sector+s,qfs_sec)) return -1;
+    }
+    e->size=size;
+    return qfs_save_dir();
+}
+
 /* ---------------- shell ---------------- */
 static char line_buf[256];
 static int parse_int(const char*s,int*out){
@@ -618,6 +801,15 @@ static void cmd_help(void){
          "  disk            ATA disk IDENTIFY info\n"
          "  readsec <lba>   hex dump first 64 bytes of sector\n"
          "  disksig         read signature string at sector 1\n"
+         "  writesec <lba> <text>  write text to a disk sector\n"
+         "  exec hello      load + run ELF user program (ring 3)\n"
+         "  exec bad        corrupted ELF is rejected safely\n"
+         "  format          create QodoraFS on disk (ERASES FS area)\n"
+         "  fsinfo          QodoraFS status\n"
+         "  fsls            list persistent files\n"
+         "  fswrite <f> <txt>  write persistent file\n"
+         "  fscat <f>       show persistent file\n"
+         "  fsrm <f>        delete persistent file\n"
          "  uptime          seconds since boot\n"
          "  color <name>    green|cyan|yellow|white|magenta\n"
          "  clear           clear screen\n"
@@ -630,11 +822,11 @@ static void run_command(char*line){
     if(!*line) return;
     if(!kstrcmp(line,"help")) cmd_help();
     else if(!kstrcmp(line,"about"))
-        puts("Qodora Kernel v2.0.0 — designed and developed by Shiboshree Roy.\n"
+        puts("Qodora Kernel v3.0.0 — designed and developed by Shiboshree Roy.\n"
              "From-scratch x86 kernel: paging, ring-3 user mode + syscalls,\n"
-             "ATA disk driver, interrupts, memory allocator, heap, RamFS,\n"
-             "cooperative tasks and shell.\n");
-    else if(!kstrcmp(line,"version")) puts("Qodora Kernel 2.0.0 (i386, Multiboot)\n");
+             "ELF loader, ATA disk read/write, persistent QodoraFS, RamFS,\n"
+             "interrupts, memory allocator, heap, cooperative tasks, shell.\n");
+    else if(!kstrcmp(line,"version")) puts("Qodora Kernel 3.0.0 (i386, Multiboot)\n");
     else if(!kstrcmp(line,"clear")){ vga_clear(); puts("\x1b[2J\x1b[H"); }
     else if(!kstrcmp(line,"uptime")){ puts("uptime: "); putu(ticks/100); puts(" seconds ("); putu(ticks); puts(" ticks)\n"); }
     else if(!kstrcmp(line,"sysinfo")){
@@ -643,7 +835,7 @@ static void run_command(char*line){
         puts("RAM total: "); putu(total_ram_kb/1024); puts(" MB, usable: ");
         putu(usable_ram_kb/1024); puts(" MB\n");
         puts("Uptime: "); putu(ticks/100); puts(" s, timer 100 Hz, keyboard PS/2\n");
-        puts("Kernel: Qodora Kernel 2.0.0 by Shiboshree Roy\n");
+        puts("Kernel: Qodora Kernel 3.0.0 by Shiboshree Roy\n");
     }
     else if(!kstrcmp(line,"mem")){
         /* exercise allocators so stats are real */
@@ -752,6 +944,106 @@ static void run_command(char*line){
         for(int i=0;i<128&&sec[i]>=32&&sec[i]<127;i++) putc((char)sec[i]);
         putc('\n');
     }
+
+    else if(!kstrncmp(line,"writesec ",9)){
+        const char*rest=skip_word(line); int lba=0;
+        if(!parse_int(rest,&lba)||lba<0){ puts("usage: writesec <lba> <text>\n"); return; }
+        const char*text=skip_word(rest);
+        static uint8_t sec[512]; kmemset(sec,0,512);
+        size_t n=kstrlen(text); if(n>511)n=511;
+        kmemcpy(sec,text,n);
+        if(ata_write_sector((uint32_t)lba,sec)){ puts("writesec: write failed (no disk?)\n"); return; }
+        static uint8_t back[512];
+        if(ata_read_sector((uint32_t)lba,back)||kstrncmp((char*)back,text,n)){
+            puts("writesec: read-back MISMATCH\n"); return;
+        }
+        puts("writesec: sector "); putu((uint32_t)lba);
+        puts(" written + cache flushed, read-back verified: ");
+        puts(text); putc('\n');
+    }
+    else if(!kstrncmp(line,"exec ",5)){
+        const char*name=skip_word(line);
+        if(!kstrcmp(name,"hello")) exec_elf("hello.elf",hello_elf,hello_elf_len);
+        else if(!kstrcmp(name,"bad")){
+            static const uint8_t bad_elf[64]={'N','O','T','E','L','F',0};
+            exec_elf("bad.elf",bad_elf,sizeof(bad_elf));
+        }
+        else puts("exec: unknown program (try: exec hello)\n");
+    }
+    else if(!kstrcmp(line,"format")){
+        puts("format: creating QodoraFS (erases previous QodoraFS files)...\n");
+        if(qfs_format()) puts("format: failed (no ATA disk?)\n");
+        else{
+            puts("format: QodoraFS created, superblock sector ");
+            putu(QFS_SUPER_LBA); puts(", data from sector "); putu(QFS_DATA_LBA);
+            puts(", disk "); putu(ata_sectors/2048); puts(" MB\n");
+        }
+    }
+    else if(!kstrcmp(line,"fsinfo")){
+        if(!qfs_mounted) puts("QodoraFS: not mounted (run 'format' to create)\n");
+        else{
+            int files=0; uint32_t bytes=0;
+            for(int i=0;i<QFS_MAX_FILES;i++) if(qfs_dir[i].used){ files++; bytes+=qfs_dir[i].size; }
+            puts("QodoraFS mounted: magic QODORAFS v1, superblock sector ");
+            putu(QFS_SUPER_LBA); puts(", directory sectors ");
+            putu(QFS_DIR_LBA); putc('-'); putu(QFS_DIR_LBA+QFS_DIR_SECTORS-1);
+            puts(", data from sector "); putu(QFS_DATA_LBA); putc('\n');
+            puts("Files: "); putu(files); puts("/"); putu(QFS_MAX_FILES);
+            puts(", stored "); putu(bytes); puts(" bytes, next free sector ");
+            putu(qfs_next_free()); putc('\n');
+        }
+    }
+    else if(!kstrcmp(line,"fsls")){
+        if(!qfs_mounted) puts("fsls: QodoraFS not mounted (run 'format')\n");
+        else{
+            int any=0;
+            for(int i=0;i<QFS_MAX_FILES;i++) if(qfs_dir[i].used){
+                puts(qfs_dir[i].name); puts("  "); putu(qfs_dir[i].size);
+                puts(" bytes  (sector "); putu(qfs_dir[i].start_sector); puts(")\n");
+                any=1;
+            }
+            if(!any) puts("(no files)\n");
+        }
+    }
+    else if(!kstrncmp(line,"fswrite ",8)){
+        const char*rest=skip_word(line);
+        char name[32]; int i=0;
+        while(rest[i]&&rest[i]!=' '&&i<31){ name[i]=rest[i]; i++; }
+        name[i]=0;
+        const char*text=skip_word(rest);
+        int rc=qfs_write_file(name,text);
+        if(rc==0){ puts("fswrite: "); puts(name); puts(" saved to disk (");
+            putu(kstrlen(text)); puts(" bytes, persistent)\n"); }
+        else if(rc==-2) puts("fswrite: QodoraFS not mounted (run 'format' first)\n");
+        else puts("fswrite: failed\n");
+    }
+    else if(!kstrncmp(line,"fscat ",6)){
+        if(!qfs_mounted) puts("fscat: QodoraFS not mounted (run 'format')\n");
+        else{
+            struct qfs_entry*e=qfs_find(skip_word(line));
+            if(!e) puts("fscat: file not found\n");
+            else{
+                uint32_t done=0;
+                for(uint32_t sec_i=0;done<e->size;sec_i++){
+                    if(ata_read_sector(e->start_sector+sec_i,qfs_sec)){
+                        puts("\nfscat: disk read failed\n"); break;
+                    }
+                    uint32_t chunk=e->size-done; if(chunk>512)chunk=512;
+                    for(uint32_t i=0;i<chunk;i++) putc((char)qfs_sec[i]);
+                    done+=chunk;
+                }
+                putc('\n');
+            }
+        }
+    }
+    else if(!kstrncmp(line,"fsrm ",5)){
+        if(!qfs_mounted) puts("fsrm: QodoraFS not mounted (run 'format')\n");
+        else{
+            struct qfs_entry*e=qfs_find(skip_word(line));
+            if(!e) puts("fsrm: file not found\n");
+            else{ e->used=0; qfs_save_dir(); puts("fsrm: deleted\n"); }
+        }
+    }
     else if(!kstrcmp(line,"reboot")){
         puts("Rebooting...\n");
         uint8_t good=0x02;
@@ -807,7 +1099,7 @@ void kernel_main(uint32_t magic, struct mb_info*mbi){
     vga_clear();
     vga_attr=0x0B;
     puts("============================================================\n");
-    puts("  Qodora Kernel v2.0.0\n");
+    puts("  Qodora Kernel v3.0.0\n");
     puts("  Designed and developed by Shiboshree Roy\n");
     puts("============================================================\n");
     vga_attr=0x0F;
@@ -826,6 +1118,9 @@ void kernel_main(uint32_t magic, struct mb_info*mbi){
     if(ata_present){ puts("[ok] ATA disk: "); puts(ata_model); puts(" (");
         putu(ata_sectors/2048); puts(" MB)\n"); }
     else puts("[--] No ATA disk on primary master\n");
+    if(qfs_mount()==0) puts("[ok] QodoraFS mounted from disk (persistent files ready)\n");
+    else puts("[--] No QodoraFS on disk yet (shell: format)\n");
+    puts("[ok] ELF loader ready (shell: exec hello)\n");
     puts("[ok] Ring-3 user mode ready (TSS, int 0x80 syscalls)\n");
     __asm__ volatile("sti");
     puts("[ok] Interrupts enabled\n");

@@ -1,4 +1,4 @@
-# Qodora Kernel v2.0.0
+# Qodora Kernel v3.0.0
 
 **A real, bootable, from-scratch x86 operating-system kernel.**
 Designed and developed by **Shiboshree Roy** (Qodora Software Solution Service Ltd.)
@@ -10,12 +10,13 @@ Designed and developed by **Shiboshree Roy** (Qodora Software Solution Service L
 No new kernel is "more powerful than Linux". Linux is 30+ years of work by
 thousands of developers, tens of millions of lines, and drivers for almost
 every device on Earth. Qodora Kernel is the real foundation such systems are
-built from — and v2.0.0 adds the three subsystems that turn a boot demo into
-an operating system core: **paging, ring-3 user mode with syscalls, and a
-real ATA disk driver**. It is not a toy printout, and not a Linux
-replacement.
+built from. v2.0.0 added paging, ring-3 user mode with syscalls, and an ATA
+disk driver; **v3.0.0 adds an ELF program loader, ATA disk writes, and
+QodoraFS — a persistent on-disk filesystem whose files survive reboot**
+(proven by an automated two-boot test). It is not a toy printout, and not a
+Linux replacement.
 
-## What works (verified by booting in QEMU, 24/24 boot-test checks)
+## What works (verified by booting in QEMU, 45/45 checks over 2 boots)
 
 - Multiboot 1 boot into 32-bit protected mode (GRUB / QEMU `-kernel`)
 - VGA text console 80x25 with colors, scrolling, hardware cursor
@@ -28,21 +29,46 @@ replacement.
 - **Paging**: page directory + page tables, identity map of installed RAM
   (up to 128 MB), `CR0.PG` enabled, page-fault handler printing the fault
   address (CR2) and decoded error code before panicking. Kernel pages are
-  supervisor-only; only the user program's code and stack pages are
-  CPL3-accessible.
+  supervisor-only; only user program and stack pages are CPL3-accessible.
 - **Ring-3 user mode**: TSS kernel stack, `iret` drop to CPL3 with its own
-  user stack page, syscall gate `int 0x80` (IDT DPL3). The bundled user
-  program proves CPL=3 from its own CS register, prints only through
-  syscalls, queries pid/uptime, yields, and exits with a code back to the
-  shell.
-- **ATA PIO disk driver**: primary-bus master detection with IDENTIFY
-  (model, serial, capacity), LBA28 sector reads. Verified against a QEMU
-  raw disk image with a known signature string at sector 1.
+  user stack page, syscall gate `int 0x80` (IDT DPL3).
+- **ELF32 loader** (new in v3): parses the ELF header and program headers,
+  validates magic/class/machine/type and every `PT_LOAD` segment (bounds,
+  user-area addresses), copies segments into CPL3-accessible pages, zeroes
+  BSS, and enters ring 3 at the ELF entry point. A corrupted ELF is
+  rejected with a clear error — no crash (`exec bad`). The shipped user
+  program `user/hello.c` is a real freestanding ELF executable
+  (`build/hello.elf`, embedded into the kernel image at build time); it
+  prints through syscalls only, proves CPL=3, writes its `.data`/`.bss`,
+  and exits with code 42 (`exec hello`).
+- **ATA PIO disk driver**: primary-bus master IDENTIFY (model, serial,
+  capacity), LBA28 sector **reads and writes** with CACHE FLUSH
+  (`writesec` verifies by read-back).
+- **QodoraFS persistent filesystem** (new in v3): superblock + directory +
+  contiguous file data on the ATA disk (layout below). Files written with
+  `fswrite` are still there after reboot — the automated test boots QEMU
+  twice against the same disk image and reads the file back in boot 2.
 - `kmalloc`/`kfree` free-list heap (4 MB arena)
-- RamFS: create/read/write/delete files, preloaded `README.txt`, `about.txt`
+- RamFS: volatile in-memory files, preloaded `README.txt`, `about.txt`
 - Cooperative multitasking: real assembly context switch, round-robin tasks
   with per-task timer-tick accounting
 - Qodora Shell with line editing
+
+## QodoraFS on-disk layout
+
+512-byte sectors, LBA28 addressing on the primary ATA master:
+
+| Sectors   | Contents                                                        |
+|-----------|-----------------------------------------------------------------|
+| 0–63      | Reserved (boot/signature area, never touched by QodoraFS)       |
+| 64        | Superblock: magic `QODORAFS`, version 1, geometry               |
+| 65–68     | Directory: 32 entries × 64 bytes (name, size, start sector, sector count, used flag) |
+| 128–end   | File data, contiguous allocation (bump allocator)               |
+
+Rules: max 32 files, max 64 KB per file, flat namespace (no
+subdirectories). `format` creates the filesystem (erases previous QodoraFS
+files). Deleted or outgrown space is reclaimed on the next `format`. There
+is no journaling, permissions, or timestamps — simple and honest.
 
 ## Syscall interface (`int 0x80`)
 
@@ -61,12 +87,21 @@ ABI: `eax` = number, `ebx`/`ecx`/`edx` = arguments, return value in `eax`.
 ```
 help  about  sysinfo  mem  ls  cat <file>  write <file> <text>  rm <file>
 echo <text>  calc <a> <op> <b>  tasks  paging  usermode  disk
-readsec <lba>  disksig  uptime  color <name>  clear  version  reboot  halt
+readsec <lba>  disksig  writesec <lba> <text>
+exec hello  exec bad
+format  fsinfo  fsls  fswrite <file> <text>  fscat <file>  fsrm <file>
+uptime  color <name>  clear  version  reboot  halt
 ```
 
-Try it: `paging`, then `usermode` (watch the CPL=3 program print through
-syscalls and exit with code 7), then `disk`, `disksig` and `readsec 1`
-(real ATA sector read with hex dump).
+Try the persistence proof by hand:
+
+```
+format
+fswrite note.txt Hello from before the reboot
+reboot            (or restart QEMU with the same disk image)
+fsls
+fscat note.txt    -> Hello from before the reboot
+```
 
 ## Build and run
 
@@ -74,21 +109,24 @@ Requirements: `gcc` (with `-m32` support), `make`, `python3`,
 `qemu-system-i386`.
 
 ```bash
-./build.sh              # build build/qodora-kernel.elf
+./build.sh              # build user/hello.elf + build/qodora-kernel.elf
 ./run-qemu.sh           # graphical window + test disk attached
 ./run-qemu-serial.sh    # terminal mode over serial (Ctrl-A x exits QEMU)
-python3 test-boot.py    # automated boot test (24 checks, incl. disk)
+python3 test-boot.py    # automated test: 45 checks over TWO boots
 ```
 
-The run scripts create `build/test-disk.img` (8 MB raw image, signature
-`QODORA-DISK-SIGNATURE-v2 ...` at sector 1, via `tools/make-test-disk.py`)
-and attach it as the primary IDE master, so `disk`/`disksig`/`readsec`
-work out of the box. To use your own image instead:
+The run scripts create `build/test-disk.img` (8 MB raw image, signature at
+sector 1, via `tools/make-test-disk.py`) only if it does not exist, and
+attach it as the primary IDE master — so QodoraFS files persist between
+runs. Delete the image (or run `format`) to start clean. Your own image:
 
 ```bash
 qemu-system-i386 -kernel build/qodora-kernel.elf -m 128M \
   -drive file=your-disk.img,format=raw,if=ide,index=0
 ```
+
+**Warning:** `format`, `fswrite`, and `writesec` really write to the
+attached disk. Only attach disk images you are willing to overwrite.
 
 ## Running on real hardware / VirtualBox
 
@@ -103,8 +141,9 @@ menuentry "Qodora Kernel" {
 
 Put the ELF on a GRUB-bootable USB/ISO and boot from it. **Caution:** test in
 QEMU/VirtualBox first. Real hardware varies (UEFI-only machines need
-CSM/legacy boot for this 32-bit Multiboot path). The ATA driver only
-*reads* (IDENTIFY + sector reads, no writes), but always keep your normal
+CSM/legacy boot for this 32-bit Multiboot path). QodoraFS writes go to the
+primary ATA master disk — on real hardware that could be a real drive, so
+do not run `format`/`writesec` unless you mean it. Always keep your normal
 OS boot entry available.
 
 ## Architecture
@@ -114,26 +153,33 @@ src/boot.S               Multiboot header, stack, GDT/IDT/TSS loaders,
                          ISR/IRQ/syscall stubs, context switch,
                          ring-3 entry/exit (GNU as)
 src/kernel.c             Freestanding C kernel: VGA, serial, interrupts,
-                         paging, ATA PIO driver, syscalls, user program,
-                         memory, heap, RamFS, tasks, shell (no libc)
-linker.ld                Load at 1 MB, Multiboot header first
-Makefile                 gcc -m32 -ffreestanding, one-command build
+                         paging, ELF loader, ATA PIO read/write, QodoraFS,
+                         syscalls, memory, heap, RamFS, tasks, shell (no libc)
+user/hello.c             Freestanding ring-3 ELF user program (syscalls only)
+user/user.ld             User program link script (loads at 32 MB)
+linker.ld                Kernel load at 1 MB, Multiboot header first
+Makefile                 Builds hello.elf, embeds it, builds the kernel
 tools/make-test-disk.py  8 MB raw test disk with sector-1 signature
-test-boot.py             Automated QEMU boot + shell verification (24 checks)
+tools/embed-elf.py       Embeds build/hello.elf into the kernel image
+test-boot.py             Automated QEMU test: 45 checks, 2 boots, persistence
 ```
 
 ## Honest limits
 
 - Identity-mapped paging only — no per-process address spaces yet
-- One built-in user program; no ELF loader, no `fork`/`exec`
-- ATA PIO reads only (LBA28, primary master); no writes, no AHCI/NVMe
-- RamFS is volatile; no persistent filesystem yet
+- One embedded ELF program (`exec hello`); no `fork`, no loading programs
+  from disk yet, user pages are RWX
+- QodoraFS is contiguous and flat: no directories, permissions, timestamps,
+  or journaling; deleted space is reclaimed only by `format`
+- ATA PIO only (LBA28, primary master); no AHCI/NVMe/SATA
+- Cooperative scheduling (no preemption)
 - No network, USB, or graphics drivers; 32-bit only
 
-## Roadmap (v3)
+## Roadmap (v4)
 
-Per-process page directories → ELF program loader → preemptive scheduling
-→ ATA writes + persistent filesystem (FAT32) → network driver → 64-bit port.
+Per-process page directories → load ELF programs from QodoraFS →
+preemptive scheduling → FAT32 read/write → network driver (RTL8139/e1000) →
+64-bit long-mode port.
 
 ## License
 
